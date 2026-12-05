@@ -123,3 +123,45 @@ async fn test_conn_stats() -> Result<()> {
 
     Ok(())
 }
+
+#[tokio::test]
+async fn test_send_without_selected_pair_never_uses_unvalidated_pair() -> Result<()> {
+    use std::time::UNIX_EPOCH;
+
+    use crate::candidate::candidate_base::CandidateBaseConfig;
+    use crate::candidate::candidate_host::CandidateHostConfig;
+
+    let a = Agent::new(AgentConfig::default()).await?;
+    let host = |address: &str, port: u16| -> Result<Arc<dyn Candidate + Send + Sync>> {
+        Ok(Arc::new(
+            CandidateHostConfig {
+                base_config: CandidateBaseConfig {
+                    network: "udp".to_owned(),
+                    address: address.to_owned(),
+                    port,
+                    component: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .new_candidate_host()?,
+        ))
+    };
+    let local = host("192.168.1.1", 19216)?;
+    let remote = host("192.168.1.2", 19217)?;
+    // A checklist pair that has not passed connectivity checks, as right after
+    // an ICE restart cleared the selected pair.
+    a.internal.add_pair(local.clone(), remote).await;
+    assert!(a.internal.agent_conn.get_selected_pair().is_none());
+
+    let n = a.internal.agent_conn.send(&[0x17, 0xfe, 0xfd, 0, 1]).await?;
+    assert_eq!(n, 0, "a packet with no selected pair is dropped");
+    assert_eq!(
+        local.last_sent(),
+        UNIX_EPOCH,
+        "the unvalidated pair must not carry application data"
+    );
+
+    a.close().await?;
+    Ok(())
+}

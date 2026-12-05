@@ -204,9 +204,10 @@ impl Conn for AgentConn {
             return Err(util::Error::Other("ErrIceWriteStunMessage".into()));
         }
 
+        // Only the selected pair has passed connectivity checks. Without one
+        // (before nomination, or while an ICE restart re-converges) the packet
+        // is dropped: an unvalidated pair may be unreachable, or unconsented.
         let result = if let Some(pair) = self.get_selected_pair() {
-            pair.write(buf).await
-        } else if let Some(pair) = self.get_best_available_candidate_pair().await {
             pair.write(buf).await
         } else {
             Ok(0)
