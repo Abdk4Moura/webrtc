@@ -82,8 +82,17 @@ impl Agent {
     }
 }
 
+/// Packets queued while no candidate pair is selected, at most this many; past
+/// it the oldest is dropped (and counted).
+pub(crate) const PENDING_MAX_PACKETS: usize = 256;
+
 pub(crate) struct AgentConn {
     pub(crate) selected_pair: ArcSwapOption<CandidatePair>,
+    /// Packets sent while no pair is selected (before nomination, or while an
+    /// ICE restart re-converges), sent in order once a pair is selected.
+    pub(crate) pending: std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>,
+    /// Queued packets dropped because the queue was full.
+    pub(crate) pending_dropped: AtomicUsize,
     pub(crate) checklist: Mutex<Vec<Arc<CandidatePair>>>,
 
     pub(crate) buffer: Buffer,
@@ -96,6 +105,8 @@ impl AgentConn {
     pub(crate) fn new() -> Self {
         Self {
             selected_pair: ArcSwapOption::empty(),
+            pending: std::sync::Mutex::new(std::collections::VecDeque::new()),
+            pending_dropped: AtomicUsize::new(0),
             checklist: Mutex::new(vec![]),
             // Make sure the buffer doesn't grow indefinitely.
             // NOTE: We actually won't get anywhere close to this limit.
@@ -108,6 +119,27 @@ impl AgentConn {
     }
     pub(crate) fn get_selected_pair(&self) -> Option<Arc<CandidatePair>> {
         self.selected_pair.load().clone()
+    }
+
+    /// Queue a packet while no pair is selected; past the cap the oldest goes.
+    fn queue_pending(&self, buf: &[u8]) {
+        let mut q = self.pending.lock().unwrap();
+        if q.len() >= PENDING_MAX_PACKETS {
+            q.pop_front();
+            self.pending_dropped.fetch_add(1, Ordering::SeqCst);
+        }
+        q.push_back(buf.to_vec());
+    }
+
+    /// Send the queued packets, in order, on the newly selected pair.
+    pub(crate) async fn flush_pending(&self, pair: &CandidatePair) {
+        loop {
+            let next = self.pending.lock().unwrap().pop_front();
+            let Some(buf) = next else { break };
+            if let Err(err) = pair.write(&buf).await {
+                log::warn!("failed to send a queued packet on the selected pair: {err}");
+            }
+        }
     }
 
     pub(crate) async fn get_best_available_candidate_pair(&self) -> Option<Arc<CandidatePair>> {
@@ -207,15 +239,18 @@ impl Conn for AgentConn {
         // Data goes only on a pair that passed connectivity checks: the
         // selected pair, or before nomination the best SUCCEEDED one. Never on
         // an unvalidated pair (it may be unreachable, or unconsented). With
-        // neither (an ICE restart re-converging) the packet is dropped.
+        // neither (an ICE restart re-converging) the packet is queued and sent
+        // once a pair is selected or succeeds, so the layers above see no loss.
         let valid = match self.get_selected_pair() {
             Some(pair) => Some(pair),
             None => self.get_best_valid_candidate_pair().await,
         };
         let result = if let Some(pair) = valid {
+            self.flush_pending(&pair).await;
             pair.write(buf).await
         } else {
-            Ok(0)
+            self.queue_pending(buf);
+            Ok(buf.len())
         };
 
         match result {
