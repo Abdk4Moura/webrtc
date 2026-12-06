@@ -334,7 +334,8 @@ impl AgentInternal {
 
         if let Some(p) = p {
             p.nominated.store(true, Ordering::SeqCst);
-            self.agent_conn.selected_pair.store(Some(p));
+            self.agent_conn.selected_pair.store(Some(p.clone()));
+            self.agent_conn.flush_pending(&p).await;
 
             self.update_connection_state(ConnectionState::Connected)
                 .await;

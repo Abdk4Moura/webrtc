@@ -154,13 +154,67 @@ async fn test_send_without_selected_pair_never_uses_unvalidated_pair() -> Result
     a.internal.add_pair(local.clone(), remote).await;
     assert!(a.internal.agent_conn.get_selected_pair().is_none());
 
-    let n = a.internal.agent_conn.send(&[0x17, 0xfe, 0xfd, 0, 1]).await?;
-    assert_eq!(n, 0, "a packet with no selected pair is dropped");
+    a.internal.agent_conn.send(&[0x17, 0xfe, 0xfd, 0, 1]).await?;
     assert_eq!(
         local.last_sent(),
         UNIX_EPOCH,
         "the unvalidated pair must not carry application data"
     );
+
+    a.close().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn test_packets_without_a_selected_pair_are_queued_then_sent_on_selection() -> Result<()> {
+    use std::time::UNIX_EPOCH;
+
+    use crate::candidate::candidate_base::CandidateBaseConfig;
+    use crate::candidate::candidate_host::CandidateHostConfig;
+    use crate::candidate::CandidatePair;
+
+    let a = Agent::new(AgentConfig::default()).await?;
+    let host = |address: &str, port: u16| -> Result<Arc<dyn Candidate + Send + Sync>> {
+        Ok(Arc::new(
+            CandidateHostConfig {
+                base_config: CandidateBaseConfig {
+                    network: "udp".to_owned(),
+                    address: address.to_owned(),
+                    port,
+                    component: 1,
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .new_candidate_host()?,
+        ))
+    };
+    let local = host("192.168.1.1", 19216)?;
+    let remote = host("192.168.1.2", 19217)?;
+    let conn = &a.internal.agent_conn;
+
+    // No pair selected (an ICE restart re-converging): nothing goes out, the
+    // packets wait, and the caller sees no loss.
+    for i in 0..3u8 {
+        let n = conn.send(&[0x17, 0xfe, 0xfd, 0, i]).await?;
+        assert_eq!(n, 5, "a queued packet is accepted whole");
+    }
+    assert_eq!(conn.pending.lock().unwrap().len(), 3);
+    assert_eq!(local.last_sent(), UNIX_EPOCH);
+
+    // A pair is selected: the queue goes out on it, in order, and empties.
+    let pair = Arc::new(CandidatePair::new(local.clone(), remote, true));
+    a.internal.set_selected_pair(Some(pair)).await;
+    assert!(conn.pending.lock().unwrap().is_empty(), "the queue is sent on selection");
+    assert_ne!(local.last_sent(), UNIX_EPOCH, "the queued packets left on the selected pair");
+
+    // Bounded: past the cap the oldest is dropped, and counted.
+    a.internal.set_selected_pair(None).await;
+    for i in 0..(super::agent_transport::PENDING_MAX_PACKETS + 5) {
+        conn.send(&[0x17, 0xfe, 0xfd, 1, (i % 251) as u8]).await?;
+    }
+    assert_eq!(conn.pending.lock().unwrap().len(), super::agent_transport::PENDING_MAX_PACKETS);
+    assert_eq!(conn.pending_dropped.load(std::sync::atomic::Ordering::SeqCst), 5);
 
     a.close().await?;
     Ok(())
