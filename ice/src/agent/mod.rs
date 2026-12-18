@@ -424,10 +424,12 @@ impl Agent {
             *checklist = vec![];
         }
 
-        // Make before break: the selected pair keeps carrying data until
-        // the restart selects a new one (see `AgentConn::previous_pair`).
-        self.internal.retire_selected_pair().await;
-        self.internal.delete_all_candidates().await;
+        // Make before break: the generation that carries data keeps doing
+        // so until the restart selects a new pair (`retire_generation`).
+        if !self.internal.retire_generation().await {
+            self.internal.set_selected_pair(None).await;
+            self.internal.delete_all_candidates().await;
+        }
         self.internal.start().await;
 
         // Restart is used by NewAgent. Accept/Connect should be used to move to checking

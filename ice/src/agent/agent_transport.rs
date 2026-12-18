@@ -84,12 +84,14 @@ impl Agent {
 
 pub(crate) struct AgentConn {
     pub(crate) selected_pair: ArcSwapOption<CandidatePair>,
-    /// The pair that was selected when an ICE restart began. It keeps
-    /// carrying data both ways until the restart selects a new pair (make
-    /// before break, as a browser does): a restart that dropped it at once
-    /// left the link silent for the whole re-gathering and re-checking, and
-    /// SCTP's retransmission timer backed off through that silence, so the
-    /// link carried nothing for several times longer still.
+    /// While an ICE restart converges, the pair data goes on: the one that
+    /// was selected when the restart began, then whichever pair of that
+    /// generation the peer is sending on. It keeps carrying data until the
+    /// restart selects a new pair (make before break, as a browser does): a
+    /// restart that dropped it at once left the link silent through the
+    /// whole re-gathering and re-checking, and SCTP's retransmission timer
+    /// backed off through that silence, so the link carried nothing for
+    /// several times longer still.
     pub(crate) previous_pair: ArcSwapOption<CandidatePair>,
     pub(crate) checklist: Mutex<Vec<Arc<CandidatePair>>>,
 

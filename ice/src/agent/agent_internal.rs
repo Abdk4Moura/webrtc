@@ -63,6 +63,10 @@ pub struct AgentInternal {
 
     pub(crate) agent_conn: Arc<AgentConn>,
 
+    /// The candidates of the generation an ICE restart replaced, kept open
+    /// until the restart selects a pair (see `retire_generation`).
+    pub(crate) retired: SyncMutex<Option<Retired>>,
+
     // the following variables won't be changed after init_with_defaults()
     pub(crate) insecure_skip_verify: bool,
     pub(crate) max_binding_requests: u16,
@@ -157,6 +161,8 @@ impl AgentInternal {
 
             // AgentConn
             agent_conn: Arc::new(AgentConn::new()),
+
+            retired: SyncMutex::new(None),
         };
 
         let chan_receivers = ChanReceivers {
@@ -304,7 +310,7 @@ impl AgentInternal {
             // Connection has gone to failed, release all gathered candidates
             if new_state == ConnectionState::Failed {
                 self.delete_all_candidates().await;
-                self.close_previous_pair().await;
+                self.close_retired().await;
             }
 
             log::info!(
@@ -336,14 +342,11 @@ impl AgentInternal {
         if let Some(p) = p {
             p.nominated.store(true, Ordering::SeqCst);
             self.agent_conn.selected_pair.store(Some(p));
-            // The restart is done: the pair that served through it retires.
-            // Closed off this path: a relay candidate's close deallocates on
-            // its TURN server, and selection must not wait on that.
-            if let Some(prev) = self.agent_conn.previous_pair.swap(None) {
-                tokio::spawn(async move {
-                    let _ = prev.local.close().await;
-                    let _ = prev.remote.close().await;
-                });
+            // The restart is done: the generation that served through it
+            // retires. Closed off this path: a relay candidate's close
+            // deallocates on its TURN server, and selection must not wait.
+            if let Some(old) = self.take_retired() {
+                tokio::spawn(async move { old.close().await });
             }
 
             self.update_connection_state(ConnectionState::Connected)
@@ -628,7 +631,7 @@ impl AgentInternal {
             done_tx.take();
         };
         self.delete_all_candidates().await;
-        self.close_previous_pair().await;
+        self.close_retired().await;
         {
             let mut started_ch_tx = self.started_ch_tx.lock().await;
             started_ch_tx.take();
@@ -696,62 +699,89 @@ impl AgentInternal {
         }
     }
 
-    /// An ICE restart begins: the selected pair stops being selected but
-    /// keeps serving (`AgentConn::previous_pair`) until the restart selects a
-    /// new one; every other candidate is released. Its two candidates leave
-    /// the candidate lists, so the restart's checks never pair them again,
-    /// and stay open, so the pair still sends and receives. A restart that
-    /// begins while an earlier one is still converging keeps the pair the
-    /// earlier one kept: that is the pair that last carried data.
-    pub(crate) async fn retire_selected_pair(&self) {
-        let selected = self.agent_conn.selected_pair.swap(None);
-        if self.agent_conn.previous_pair.load().is_some() {
-            return;
-        }
-        let Some(pair) = selected else {
-            return;
+    /// An ICE restart begins. With a selected pair and no restart already
+    /// converging, the whole generation retires instead of closing: its
+    /// candidates leave the candidate lists (the restart's checks never pair
+    /// them again) but stay open, the selected pair keeps carrying data
+    /// (`AgentConn::previous_pair`), and packets from any of its remote
+    /// candidates on any of its local candidates are still accepted. The
+    /// whole generation, not only the selected pair: the two ends' selected
+    /// pairs need not be the same pair (a browser may send from its host
+    /// candidate to our relay while we send from our relay to its relay),
+    /// so keeping only ours dropped everything the peer sent. Returns false
+    /// when there is nothing to keep (no selected pair) or a generation is
+    /// already retired (a restart during a restart keeps the generation that
+    /// last carried data); the caller then releases the current candidates.
+    pub(crate) async fn retire_generation(&self) -> bool {
+        let Some(selected) = self.agent_conn.selected_pair.load_full() else {
+            return false;
         };
-        {
+        if self.retired.lock().is_some() {
+            self.agent_conn.selected_pair.store(None);
+            return false;
+        }
+        let local: Vec<_> = {
             let mut local_candidates = self.local_candidates.lock().await;
-            for cs in local_candidates.values_mut() {
-                cs.retain(|c| !c.equal(&*pair.local));
-            }
-        }
-        {
-            let mut remote_candidates = self.remote_candidates.lock().await;
-            for cs in remote_candidates.values_mut() {
-                cs.retain(|c| !c.equal(&*pair.remote));
-            }
-        }
-        self.agent_conn.previous_pair.store(Some(pair));
-    }
-
-    /// Release the pair kept through an ICE restart (the restart selected a
-    /// new pair, or the agent failed or closed).
-    pub(crate) async fn close_previous_pair(&self) {
-        let Some(pair) = self.agent_conn.previous_pair.swap(None) else {
-            return;
+            local_candidates.drain().flat_map(|(_, cs)| cs).collect()
         };
-        for c in [&pair.local, &pair.remote] {
-            if let Err(err) = c.close().await {
-                log::warn!(
-                    "[{}]: Failed to close candidate {}: {}",
-                    self.get_name(),
-                    c,
-                    err
-                );
-            }
+        {
+            // Under the remote list's lock, so a packet is always validated
+            // against one generation or the other, never neither.
+            let mut remote_candidates = self.remote_candidates.lock().await;
+            let remote: Vec<_> = remote_candidates.drain().flat_map(|(_, cs)| cs).collect();
+            *self.retired.lock() = Some(Retired { local, remote });
+        }
+        self.agent_conn.previous_pair.store(Some(selected));
+        self.agent_conn.selected_pair.store(None);
+        true
+    }
+
+    fn take_retired(&self) -> Option<Retired> {
+        let old = self.retired.lock().take();
+        self.agent_conn.previous_pair.store(None);
+        old
+    }
+
+    /// Release the generation kept through an ICE restart (the agent failed
+    /// or closed).
+    pub(crate) async fn close_retired(&self) {
+        if let Some(old) = self.take_retired() {
+            old.close().await;
         }
     }
 
-    /// Whether a packet from `remote` on `local` belongs to the pair kept
-    /// through an ICE restart.
-    fn on_previous_pair(&self, local: &Arc<dyn Candidate + Send + Sync>, remote: SocketAddr) -> bool {
-        self.agent_conn
+    /// A packet from `remote` on `local` belongs to the retired generation:
+    /// accept it, and send where the peer sends from (the pair it is using
+    /// is alive; the one we last selected may not be).
+    fn accept_retired(&self, local: &Arc<dyn Candidate + Send + Sync>, remote: SocketAddr) -> bool {
+        let rc = {
+            let retired = self.retired.lock();
+            let Some(r) = retired.as_ref() else {
+                return false;
+            };
+            if !r.local.iter().any(|c| Arc::ptr_eq(c, local) || c.equal(&**local)) {
+                return false;
+            }
+            match r.remote.iter().find(|c| c.addr() == remote) {
+                Some(c) => c.clone(),
+                None => return false,
+            }
+        };
+        rc.seen(false);
+        let same = self
+            .agent_conn
             .previous_pair
             .load()
             .as_ref()
-            .is_some_and(|p| p.local.equal(&**local) && p.remote.addr() == remote)
+            .is_some_and(|p| p.local.equal(&**local) && p.remote.addr() == remote);
+        if !same {
+            self.agent_conn.previous_pair.store(Some(Arc::new(CandidatePair::new(
+                local.clone(),
+                rc,
+                self.is_controlling.load(Ordering::SeqCst),
+            ))));
+        }
+        true
     }
 
     pub(crate) async fn find_remote_candidate(
@@ -1048,18 +1078,11 @@ impl AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
     ) -> bool {
-        if self.on_previous_pair(local, remote) {
-            if let Some(p) = self.agent_conn.previous_pair.load().as_ref() {
-                p.remote.seen(false);
-            }
+        if let Some(remote_candidate) = self.find_remote_candidate(local.network_type(), remote).await {
+            remote_candidate.seen(false);
             return true;
         }
-        self.find_remote_candidate(local.network_type(), remote)
-            .await
-            .is_some_and(|remote_candidate| {
-                remote_candidate.seen(false);
-                true
-            })
+        self.accept_retired(local, remote)
     }
 
     /// Sets the credentials of the remote agent.
@@ -1265,6 +1288,20 @@ impl AgentInternal {
             "controlling"
         } else {
             "controlled"
+        }
+    }
+}
+
+/// The candidates of a generation an ICE restart replaced.
+pub(crate) struct Retired {
+    pub(crate) local: Vec<Arc<dyn Candidate + Send + Sync>>,
+    pub(crate) remote: Vec<Arc<dyn Candidate + Send + Sync>>,
+}
+
+impl Retired {
+    async fn close(self) {
+        for c in self.local.iter().chain(self.remote.iter()) {
+            let _ = c.close().await;
         }
     }
 }

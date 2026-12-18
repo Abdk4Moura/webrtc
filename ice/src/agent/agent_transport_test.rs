@@ -271,3 +271,61 @@ async fn test_restart_previous_pair_retires_when_a_new_pair_is_selected() -> Res
     b_agent.close().await?;
     Ok(())
 }
+
+/// The two ends' selected pairs need not be the same pair: a browser may
+/// send from its host candidate to our relay while we send from our relay to
+/// its relay. Through a restart, packets from any remote candidate of the old
+/// generation on any of its local candidates are still accepted, and data
+/// follows the pair the peer sends on. Keeping only our own selected pair
+/// dropped everything such a peer sent until the restart converged.
+#[tokio::test]
+async fn test_restart_accepts_the_whole_old_generation_and_follows_the_peer() -> Result<()> {
+    use crate::candidate::candidate_base::CandidateBaseConfig;
+    use crate::candidate::candidate_host::CandidateHostConfig;
+
+    let (_a_conn, _b_conn, a_agent, b_agent) = pipe(None, None).await?;
+    let selected = a_agent.get_selected_candidate_pair().expect("a selected pair");
+
+    // Another remote candidate of the same generation, as the address a peer
+    // whose own selected pair differs from ours sends from.
+    let other: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: selected.remote.address(),
+                port: 9,
+                component: 1,
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    a_agent.internal.add_remote_candidate(&other).await;
+    assert!(a_agent.internal.validate_non_stun_traffic(&selected.local, other.addr()).await);
+
+    a_agent.restart("".to_owned(), "".to_owned()).await?;
+    b_agent.restart("".to_owned(), "".to_owned()).await?;
+
+    assert!(
+        a_agent.internal.validate_non_stun_traffic(&selected.local, selected.remote.addr()).await,
+        "the selected pair's peer is heard through the restart"
+    );
+    assert!(
+        a_agent.internal.validate_non_stun_traffic(&selected.local, other.addr()).await,
+        "a packet from another remote of the old generation is accepted through the restart"
+    );
+    let follows = a_agent.internal.agent_conn.previous_pair.load_full().expect("a pair serves the restart");
+    assert_eq!(follows.remote.addr(), other.addr(), "data follows the pair the peer sends on");
+    assert!(
+        !a_agent
+            .internal
+            .validate_non_stun_traffic(&selected.local, std::net::SocketAddr::new(other.addr().ip(), 7))
+            .await,
+        "an address that was never a remote candidate is not"
+    );
+
+    a_agent.close().await?;
+    b_agent.close().await?;
+    Ok(())
+}
