@@ -304,6 +304,7 @@ impl AgentInternal {
             // Connection has gone to failed, release all gathered candidates
             if new_state == ConnectionState::Failed {
                 self.delete_all_candidates().await;
+                self.close_previous_pair().await;
             }
 
             log::info!(
@@ -335,6 +336,15 @@ impl AgentInternal {
         if let Some(p) = p {
             p.nominated.store(true, Ordering::SeqCst);
             self.agent_conn.selected_pair.store(Some(p));
+            // The restart is done: the pair that served through it retires.
+            // Closed off this path: a relay candidate's close deallocates on
+            // its TURN server, and selection must not wait on that.
+            if let Some(prev) = self.agent_conn.previous_pair.swap(None) {
+                tokio::spawn(async move {
+                    let _ = prev.local.close().await;
+                    let _ = prev.remote.close().await;
+                });
+            }
 
             self.update_connection_state(ConnectionState::Connected)
                 .await;
@@ -618,6 +628,7 @@ impl AgentInternal {
             done_tx.take();
         };
         self.delete_all_candidates().await;
+        self.close_previous_pair().await;
         {
             let mut started_ch_tx = self.started_ch_tx.lock().await;
             started_ch_tx.take();
@@ -683,6 +694,64 @@ impl AgentInternal {
             }
             remote_candidates.clear();
         }
+    }
+
+    /// An ICE restart begins: the selected pair stops being selected but
+    /// keeps serving (`AgentConn::previous_pair`) until the restart selects a
+    /// new one; every other candidate is released. Its two candidates leave
+    /// the candidate lists, so the restart's checks never pair them again,
+    /// and stay open, so the pair still sends and receives. A restart that
+    /// begins while an earlier one is still converging keeps the pair the
+    /// earlier one kept: that is the pair that last carried data.
+    pub(crate) async fn retire_selected_pair(&self) {
+        let selected = self.agent_conn.selected_pair.swap(None);
+        if self.agent_conn.previous_pair.load().is_some() {
+            return;
+        }
+        let Some(pair) = selected else {
+            return;
+        };
+        {
+            let mut local_candidates = self.local_candidates.lock().await;
+            for cs in local_candidates.values_mut() {
+                cs.retain(|c| !c.equal(&*pair.local));
+            }
+        }
+        {
+            let mut remote_candidates = self.remote_candidates.lock().await;
+            for cs in remote_candidates.values_mut() {
+                cs.retain(|c| !c.equal(&*pair.remote));
+            }
+        }
+        self.agent_conn.previous_pair.store(Some(pair));
+    }
+
+    /// Release the pair kept through an ICE restart (the restart selected a
+    /// new pair, or the agent failed or closed).
+    pub(crate) async fn close_previous_pair(&self) {
+        let Some(pair) = self.agent_conn.previous_pair.swap(None) else {
+            return;
+        };
+        for c in [&pair.local, &pair.remote] {
+            if let Err(err) = c.close().await {
+                log::warn!(
+                    "[{}]: Failed to close candidate {}: {}",
+                    self.get_name(),
+                    c,
+                    err
+                );
+            }
+        }
+    }
+
+    /// Whether a packet from `remote` on `local` belongs to the pair kept
+    /// through an ICE restart.
+    fn on_previous_pair(&self, local: &Arc<dyn Candidate + Send + Sync>, remote: SocketAddr) -> bool {
+        self.agent_conn
+            .previous_pair
+            .load()
+            .as_ref()
+            .is_some_and(|p| p.local.equal(&**local) && p.remote.addr() == remote)
     }
 
     pub(crate) async fn find_remote_candidate(
@@ -979,6 +1048,12 @@ impl AgentInternal {
         local: &Arc<dyn Candidate + Send + Sync>,
         remote: SocketAddr,
     ) -> bool {
+        if self.on_previous_pair(local, remote) {
+            if let Some(p) = self.agent_conn.previous_pair.load().as_ref() {
+                p.remote.seen(false);
+            }
+            return true;
+        }
         self.find_remote_candidate(local.network_type(), remote)
             .await
             .is_some_and(|remote_candidate| {

@@ -424,7 +424,9 @@ impl Agent {
             *checklist = vec![];
         }
 
-        self.internal.set_selected_pair(None).await;
+        // Make before break: the selected pair keeps carrying data until
+        // the restart selects a new one (see `AgentConn::previous_pair`).
+        self.internal.retire_selected_pair().await;
         self.internal.delete_all_candidates().await;
         self.internal.start().await;
 

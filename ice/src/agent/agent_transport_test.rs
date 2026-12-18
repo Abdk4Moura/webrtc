@@ -165,3 +165,109 @@ async fn test_send_without_selected_pair_never_uses_unvalidated_pair() -> Result
     a.close().await?;
     Ok(())
 }
+
+/// Sends `msg` on `from` and reads it on `to` within two seconds.
+async fn carries(from: &Arc<impl Conn>, to: &Arc<impl Conn>, msg: &[u8]) -> bool {
+    if from.send(msg).await.unwrap_or(0) != msg.len() {
+        return false;
+    }
+    let mut buf = vec![0u8; 1500];
+    match tokio::time::timeout(Duration::from_secs(2), to.recv(&mut buf)).await {
+        Ok(Ok(n)) => &buf[..n] == msg,
+        r => {
+                    false
+        }
+    }
+}
+
+/// An ICE restart keeps the pair it had carrying data both ways until the
+/// restart selects a new one (make before break). A restart that dropped the
+/// selected pair at once left the link carrying nothing for the whole
+/// re-gathering and re-checking (seconds over a TURN relay reached by TCP),
+/// and SCTP's retransmission timer backed off through that silence, so the
+/// link stayed silent several times longer still: the TURN stream gates saw
+/// 14 to 23 s without a byte after a browser's restartIce().
+#[tokio::test]
+async fn test_restart_keeps_the_selected_pair_carrying_data_until_a_new_one_is_selected() -> Result<()> {
+    let (a_conn, b_conn, a_agent, b_agent) = pipe(None, None).await?;
+    let before = a_agent.get_selected_candidate_pair().expect("a selected pair");
+
+    // Both ends restart, as a renegotiation with new credentials does; the
+    // new candidates are not gathered or exchanged yet.
+    a_agent.restart("".to_owned(), "".to_owned()).await?;
+    b_agent.restart("".to_owned(), "".to_owned()).await?;
+    let (ufrag, pwd) = b_agent.get_local_user_credentials().await;
+    a_agent.set_remote_credentials(ufrag, pwd).await?;
+    let (ufrag, pwd) = a_agent.get_local_user_credentials().await;
+    b_agent.set_remote_credentials(ufrag, pwd).await?;
+    assert!(a_agent.get_selected_candidate_pair().is_none(), "the restart is still converging");
+
+    assert!(carries(&a_conn, &b_conn, b"a to b while restarting").await, "a to b went silent during the restart");
+    assert!(carries(&b_conn, &a_conn, b"b to a while restarting").await, "b to a went silent during the restart");
+
+    // A second restart before the first converged keeps the same pair.
+    a_agent.restart("".to_owned(), "".to_owned()).await?;
+    let (ufrag, pwd) = a_agent.get_local_user_credentials().await;
+    b_agent.set_remote_credentials(ufrag, pwd).await?;
+    let (ufrag, pwd) = b_agent.get_local_user_credentials().await;
+    a_agent.set_remote_credentials(ufrag, pwd).await?;
+    assert!(carries(&a_conn, &b_conn, b"a to b, second restart").await, "a second restart dropped the pair");
+
+    // The restart converges on a new pair, and the old one retires.
+    let (a_notifier, mut a_connected) = on_connected();
+    a_agent.on_connection_state_change(a_notifier);
+    let (b_notifier, mut b_connected) = on_connected();
+    b_agent.on_connection_state_change(b_notifier);
+    gather_and_exchange_candidates(&a_agent, &b_agent).await?;
+    let _ = a_connected.recv().await;
+    let _ = b_connected.recv().await;
+    let after = a_agent.get_selected_candidate_pair().expect("a new selected pair");
+    assert!(!after.local.equal(&*before.local), "the restart selected a pair on its new candidates");
+    assert!(carries(&a_conn, &b_conn, b"a to b after the restart").await);
+    assert!(carries(&b_conn, &a_conn, b"b to a after the restart").await);
+
+    a_agent.close().await?;
+    b_agent.close().await?;
+    Ok(())
+}
+
+/// The pair kept through a restart retires (its candidates close) once the
+/// restart selects a new pair, and a failed or closed agent releases it too.
+#[tokio::test]
+async fn test_restart_previous_pair_retires_when_a_new_pair_is_selected() -> Result<()> {
+    let (_a_conn, _b_conn, a_agent, b_agent) = pipe(None, None).await?;
+    let before = a_agent.get_selected_candidate_pair().expect("a selected pair");
+
+    a_agent.restart("".to_owned(), "".to_owned()).await?;
+    b_agent.restart("".to_owned(), "".to_owned()).await?;
+    assert!(a_agent.internal.agent_conn.previous_pair.load().is_some(), "the old pair serves the restart");
+    let (ufrag, pwd) = b_agent.get_local_user_credentials().await;
+    a_agent.set_remote_credentials(ufrag, pwd).await?;
+    let (ufrag, pwd) = a_agent.get_local_user_credentials().await;
+    b_agent.set_remote_credentials(ufrag, pwd).await?;
+
+    let (a_notifier, mut a_connected) = on_connected();
+    a_agent.on_connection_state_change(a_notifier);
+    let (b_notifier, mut b_connected) = on_connected();
+    b_agent.on_connection_state_change(b_notifier);
+    gather_and_exchange_candidates(&a_agent, &b_agent).await?;
+    let _ = a_connected.recv().await;
+    let _ = b_connected.recv().await;
+
+    assert!(a_agent.internal.agent_conn.previous_pair.load().is_none(), "the old pair retired");
+    assert!(b_agent.internal.agent_conn.previous_pair.load().is_none(), "the old pair retired");
+    // Its candidate closed: a second close reports it already was.
+    let mut closed = false;
+    for _ in 0..50 {
+        if before.local.close().await.is_err() {
+            closed = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(closed, "the old pair's local candidate was closed");
+
+    a_agent.close().await?;
+    b_agent.close().await?;
+    Ok(())
+}

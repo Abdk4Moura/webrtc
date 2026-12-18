@@ -84,6 +84,13 @@ impl Agent {
 
 pub(crate) struct AgentConn {
     pub(crate) selected_pair: ArcSwapOption<CandidatePair>,
+    /// The pair that was selected when an ICE restart began. It keeps
+    /// carrying data both ways until the restart selects a new pair (make
+    /// before break, as a browser does): a restart that dropped it at once
+    /// left the link silent for the whole re-gathering and re-checking, and
+    /// SCTP's retransmission timer backed off through that silence, so the
+    /// link carried nothing for several times longer still.
+    pub(crate) previous_pair: ArcSwapOption<CandidatePair>,
     pub(crate) checklist: Mutex<Vec<Arc<CandidatePair>>>,
 
     pub(crate) buffer: Buffer,
@@ -96,6 +103,7 @@ impl AgentConn {
     pub(crate) fn new() -> Self {
         Self {
             selected_pair: ArcSwapOption::empty(),
+            previous_pair: ArcSwapOption::empty(),
             checklist: Mutex::new(vec![]),
             // Make sure the buffer doesn't grow indefinitely.
             // NOTE: We actually won't get anywhere close to this limit.
@@ -205,12 +213,16 @@ impl Conn for AgentConn {
         }
 
         // Data goes only on a pair that passed connectivity checks: the
-        // selected pair, or before nomination the best SUCCEEDED one. Never on
-        // an unvalidated pair (it may be unreachable, or unconsented). With
-        // neither (an ICE restart re-converging) the packet is dropped.
+        // selected pair, or before nomination the best SUCCEEDED one, or
+        // while an ICE restart re-converges the pair selected before it.
+        // Never on an unvalidated pair (it may be unreachable, or
+        // unconsented). With none of them the packet is dropped.
         let valid = match self.get_selected_pair() {
             Some(pair) => Some(pair),
-            None => self.get_best_valid_candidate_pair().await,
+            None => match self.get_best_valid_candidate_pair().await {
+                Some(pair) => Some(pair),
+                None => self.previous_pair.load().clone(),
+            },
         };
         let result = if let Some(pair) = valid {
             pair.write(buf).await
