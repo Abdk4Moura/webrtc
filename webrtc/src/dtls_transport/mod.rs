@@ -72,6 +72,11 @@ pub struct RTCDtlsTransport {
     pub(crate) srtp_protection_profile: Mutex<ProtectionProfile>,
     pub(crate) on_state_change_handler: ArcSwapOption<Mutex<OnDTLSTransportStateChangeHdlrFn>>,
     pub(crate) conn: Mutex<Option<Arc<DTLSConn>>>,
+    /// Set by `stop` under the `conn` lock: a handshake still running then
+    /// ends, and must not store its connection (see `start`).
+    pub(crate) stopped: AtomicBool,
+    /// Wakes a handshake in `start` when `stop` sets `stopped`.
+    pub(crate) stop_notify: tokio::sync::Notify,
 
     pub(crate) srtp_session: Mutex<Option<Arc<Session>>>,
     pub(crate) srtcp_session: Mutex<Option<Arc<Session>>>,
@@ -102,6 +107,8 @@ impl RTCDtlsTransport {
             srtp_ready_tx: Mutex::new(Some(srtp_ready_tx)),
             srtp_ready_rx: Mutex::new(Some(srtp_ready_rx)),
             state: AtomicU8::new(RTCDtlsTransportState::New as u8),
+            stopped: AtomicBool::new(false),
+            stop_notify: tokio::sync::Notify::new(),
             dtls_matcher: Some(Box::new(match_dtls)),
             ..Default::default()
         }
@@ -377,23 +384,21 @@ impl RTCDtlsTransport {
             }
 
             // Connect as DTLS Client/Server, function is blocking and we
-            // must not hold the DTLSTransport lock
-            if role == DTLSRole::Client {
-                dtls::conn::DTLSConn::new(
-                    dtls_endpoint as Arc<dyn Conn + Send + Sync>,
-                    dtls_config,
-                    true,
-                    None,
-                )
-                .await
-            } else {
-                dtls::conn::DTLSConn::new(
-                    dtls_endpoint as Arc<dyn Conn + Send + Sync>,
-                    dtls_config,
-                    false,
-                    None,
-                )
-                .await
+            // must not hold the DTLSTransport lock. The handshake belongs to
+            // this transport: `stop` ends it. It retransmits its flights for
+            // as long as it runs, also over an ICE transport that was closed
+            // under it, and its task held this transport, the SCTP transport
+            // and the ICE transport alive for the life of the process.
+            // Dropping it ends the connection's reader and writer tasks.
+            let handshake = dtls::conn::DTLSConn::new(
+                dtls_endpoint as Arc<dyn Conn + Send + Sync>,
+                dtls_config,
+                role == DTLSRole::Client,
+                None,
+            );
+            tokio::select! {
+                result = handshake => result,
+                _ = self.stopped() => Err(dtls::Error::ErrConnClosed),
             }
         } else {
             Err(dtls::Error::Other(
@@ -467,7 +472,20 @@ impl RTCDtlsTransport {
         }
 
         {
+            // The transport owns its connection only while it is not stopped.
+            // A handshake that completes after `stop` (the peer connection was
+            // closed while DTLS was connecting) would otherwise store a
+            // connection no one closes: it, the SCTP association started on
+            // it and the ICE transport beneath stayed alive for the life of the
+            // process. Decided under the same lock `stop` marks it under.
             let mut conn = self.conn.lock().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                drop(conn);
+                if let Err(err) = dtls_conn.close().await {
+                    log::error!("{err}");
+                }
+                return Err(Error::ErrConnectionClosed);
+            }
             *conn = Some(Arc::new(dtls_conn));
         }
         self.state_change(RTCDtlsTransportState::Connected).await;
@@ -475,8 +493,27 @@ impl RTCDtlsTransport {
         self.start_srtp().await
     }
 
+    /// Resolves once `stop` has run.
+    async fn stopped(&self) {
+        loop {
+            let notified = self.stop_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.stopped.load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// stops and closes the DTLSTransport object.
     pub async fn stop(&self) -> Result<()> {
+        // From here no handshake may store its connection (see `start`).
+        {
+            let _conn = self.conn.lock().await;
+            self.stopped.store(true, Ordering::SeqCst);
+        }
+        self.stop_notify.notify_waiters();
         // Try closing everything and collect the errors
         let mut close_errs: Vec<Error> = vec![];
         {
