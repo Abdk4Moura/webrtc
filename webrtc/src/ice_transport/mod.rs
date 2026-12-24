@@ -149,7 +149,11 @@ impl RTCIceTransport {
 
             let (cancel_tx, cancel_rx) = mpsc::channel(1);
             {
+                // `stop` marks the transport closed before it takes this lock.
                 let mut internal = self.internal.lock().await;
+                if self.state() == RTCIceTransportState::Closed {
+                    return Err(Error::ErrConnectionClosed);
+                }
                 internal.role = role;
                 internal.cancel_tx = Some(cancel_tx);
             }
@@ -184,7 +188,18 @@ impl RTCIceTransport {
             };
 
             {
+                // Decided under the lock `stop` takes the mux and the
+                // connection under: a stop that came while the agent was
+                // connecting took cancel_tx and found nothing else to close.
+                // A mux made after it was never closed, and its read loop held
+                // the agent's connection, its selected pair and their sockets
+                // for good.
                 let mut internal = self.internal.lock().await;
+                if internal.cancel_tx.is_none() {
+                    drop(internal);
+                    let _ = conn.close().await;
+                    return Err(Error::ErrConnectionClosed);
+                }
                 internal.conn = Some(conn);
                 internal.mux = Some(Mux::new(config));
             }
