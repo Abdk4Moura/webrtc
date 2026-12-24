@@ -212,6 +212,13 @@ impl RTCDtlsTransport {
 
         {
             let mut srtp_session = self.srtp_session.lock().await;
+            // Decided under the lock `stop` takes the session from, after it
+            // marks the transport stopped: a session made after stop was never
+            // closed, and the acceptor waiting on it held this transport, and
+            // through it the ICE transport and every ICE socket, for good.
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(Error::ErrConnectionClosed);
+            }
             *srtp_session = {
                 let se = self.srtp_endpoint.lock().await;
                 if let Some(srtp_endpoint) = &*se {
@@ -252,6 +259,9 @@ impl RTCDtlsTransport {
 
         {
             let mut srtcp_session = self.srtcp_session.lock().await;
+            if self.stopped.load(Ordering::SeqCst) {
+                return Err(Error::ErrConnectionClosed);
+            }
             *srtcp_session = {
                 let se = self.srtcp_endpoint.lock().await;
                 if let Some(srtcp_endpoint) = &*se {

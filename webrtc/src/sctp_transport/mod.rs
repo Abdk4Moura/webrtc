@@ -149,36 +149,46 @@ impl RTCSctpTransport {
             self.setting_engine.sctp_max_message_size_can_send.as_u32(),
         );
 
+        // `stop` marks the transport closed before it wakes the waiters, and
+        // notify_waiters wakes only a waiter already registered. Registering
+        // before reading the state means a stop is seen either way: a stop
+        // that came first, even before this start, was otherwise lost, and the
+        // handshake below waited on a closed DTLS connection for good, holding
+        // the peer connection's internals and every ICE socket.
+        let stopped = self.notify_tx.notified();
+        tokio::pin!(stopped);
+        stopped.as_mut().enable();
+        if self.state.load(Ordering::SeqCst) == RTCSctpTransportState::Closed as u8 {
+            return Err(Error::ErrSCTPTransportDTLS);
+        }
+
         if let Some(net_conn) = &dtls_transport.conn().await {
-            let sctp_association = loop {
-                tokio::select! {
-                    _ = self.notify_tx.notified() => {
-                        // It seems like notify_tx is only notified on Stop so perhaps this check
-                        // is redundant.
-                        // TODO: Consider renaming notify_tx to shutdown_tx.
-                        if self.state.load(Ordering::SeqCst) == RTCSctpTransportState::Closed as u8 {
-                            return Err(Error::ErrSCTPTransportDTLS);
-                        }
-                    },
-                    association = sctp::association::Association::client(sctp::association::Config {
-                        net_conn: Arc::clone(net_conn) as Arc<dyn Conn + Send + Sync>,
-                        max_receive_buffer_size: 0,
-                        max_message_size,
-                        name: String::new(),
-                        local_port,
-                        remote_port,
-                    }) => {
-                        break Arc::new(association?);
-                    }
-                };
+            let sctp_association = tokio::select! {
+                _ = &mut stopped => return Err(Error::ErrSCTPTransportDTLS),
+                association = sctp::association::Association::client(sctp::association::Config {
+                    net_conn: Arc::clone(net_conn) as Arc<dyn Conn + Send + Sync>,
+                    max_receive_buffer_size: 0,
+                    max_message_size,
+                    name: String::new(),
+                    local_port,
+                    remote_port,
+                }) => Arc::new(association?),
             };
 
             {
+                // Decided under the lock `stop` marks the transport closed
+                // under: an association made after stop is closed here, as
+                // stop would have closed it.
                 let mut sa = self.sctp_association.lock().await;
+                if self.state.load(Ordering::SeqCst) == RTCSctpTransportState::Closed as u8 {
+                    drop(sa);
+                    let _ = sctp_association.close().await;
+                    return Err(Error::ErrSCTPTransportDTLS);
+                }
                 *sa = Some(Arc::clone(&sctp_association));
+                self.state
+                    .store(RTCSctpTransportState::Connected as u8, Ordering::SeqCst);
             }
-            self.state
-                .store(RTCSctpTransportState::Connected as u8, Ordering::SeqCst);
 
             let param = AcceptDataChannelParams {
                 notify_rx: self.notify_tx.clone(),
@@ -203,17 +213,18 @@ impl RTCSctpTransport {
 
     /// Stop stops the SCTPTransport
     pub async fn stop(&self) -> Result<()> {
-        {
+        // Closed is marked under the association lock and before the waiters
+        // are woken, so `start` sees this stop wherever it is (see `start`).
+        let sa = {
             let mut sctp_association = self.sctp_association.lock().await;
-            if let Some(sa) = sctp_association.take() {
-                sa.close().await?;
-            }
-        }
-
-        self.state
-            .store(RTCSctpTransportState::Closed as u8, Ordering::SeqCst);
-
+            self.state
+                .store(RTCSctpTransportState::Closed as u8, Ordering::SeqCst);
+            sctp_association.take()
+        };
         self.notify_tx.notify_waiters();
+        if let Some(sa) = sa {
+            sa.close().await?;
+        }
 
         Ok(())
     }
