@@ -520,7 +520,7 @@ impl Net {
                 let net = vnet.lock().await;
                 net.bind(addr).await
             }
-            Net::Ifs(_) => Ok(Arc::new(UdpSocket::bind(addr).await?)),
+            Net::Ifs(_) => Ok(crate::conn::census::counted(UdpSocket::bind(addr).await?)),
         }
     }
 
@@ -545,7 +545,7 @@ impl Net {
                 let conn = UdpSocket::bind(local_addr).await?;
                 conn.connect(remote_addr).await?;
 
-                Ok(Arc::new(conn))
+                Ok(crate::conn::census::counted(conn))
             }
         }
     }
