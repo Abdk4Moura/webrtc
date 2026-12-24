@@ -100,15 +100,23 @@ impl Mux {
         endpoints: Arc<Mutex<HashMap<usize, Arc<Endpoint>>>>,
     ) {
         let mut buf = vec![0u8; buffer_size];
-        let mut n = 0usize;
         loop {
-            tokio::select! {
+            // Only what this read returned is dispatched. A failed read used
+            // to dispatch the previous packet again, and a connection that
+            // keeps failing (its agent closed) spun this loop, holding the
+            // connection and its sockets, for as long as the mux lived. As in
+            // pion: a short buffer or a timeout skips the read, any other
+            // failure ends the loop.
+            let n = tokio::select! {
                 _ = closed_ch_rx.recv() => break,
-                result = next_conn.recv(&mut buf) => {
-                    if let Ok(m) = result{
-                        n = m;
+                result = next_conn.recv(&mut buf) => match result {
+                    Ok(n) => n,
+                    Err(util::Error::ErrBufferShort) | Err(util::Error::ErrTimeout) => continue,
+                    Err(err) => {
+                        log::debug!("mux: ending readLoop, read failed: {err}");
+                        break;
                     }
-                }
+                },
             };
 
             if let Err(err) = Mux::dispatch(&buf[..n], &endpoints).await {
