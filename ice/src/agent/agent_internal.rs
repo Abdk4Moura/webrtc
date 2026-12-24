@@ -571,11 +571,21 @@ impl AgentInternal {
             (*started_ch_tx).as_ref().map(|tx| tx.subscribe())
         };
 
-        self.start_candidate(c, initialized_ch).await;
-
         let network_type = c.network_type();
         {
+            // The agent owns every candidate it runs, and `close` ends them
+            // all: it marks the agent done, then closes what local_candidates
+            // holds. Deciding here, under that lock, refuses a candidate whose
+            // gathering finished after the close (a late STUN answer) before
+            // it starts, so its socket goes with the caller's handle instead
+            // of staying open in a receive loop that nothing stops.
             let mut local_candidates = self.local_candidates.lock().await;
+            if self.done_tx.lock().await.is_none() {
+                return Err(Error::ErrClosed);
+            }
+
+            self.start_candidate(c, initialized_ch).await;
+
             if let Some(cands) = local_candidates.get(&network_type) {
                 for cand in cands {
                     if cand.equal(&**c) {

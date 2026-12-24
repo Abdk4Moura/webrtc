@@ -513,3 +513,53 @@ async fn test_vnet_gather_muxed_udp() -> Result<()> {
 
     Ok(())
 }
+
+/// A candidate whose gathering finishes after the agent closed (a STUN answer
+/// that arrives after the close, as when a connection is closed moments after
+/// it started gathering) belongs to the closed agent: it is refused and its
+/// socket is released, never started on the closed agent and held open by the
+/// receive loop no one will stop.
+#[tokio::test]
+async fn test_candidate_gathered_after_close_is_released() -> Result<()> {
+    use crate::candidate::candidate_base::CandidateBaseConfig;
+    use crate::candidate::candidate_host::CandidateHostConfig;
+
+    let a = Agent::new(AgentConfig {
+        multicast_dns_mode: MulticastDnsMode::Disabled,
+        ..Default::default()
+    })
+    .await?;
+    let internal = Arc::clone(&a.internal);
+    a.close().await?;
+
+    let sock = Arc::new(UdpSocket::bind("127.0.0.1:0").await?);
+    let port = sock.local_addr()?.port();
+    let conn: Arc<dyn util::Conn + Send + Sync> = sock;
+    let socket = Arc::downgrade(&conn);
+    let late: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "127.0.0.1".to_owned(),
+                port,
+                component: COMPONENT_RTP,
+                conn: Some(conn),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+
+    assert!(
+        internal.add_candidate(&late).await.is_err(),
+        "a closed agent took a candidate gathered after its close"
+    );
+    drop(late);
+    assert!(
+        socket.upgrade().is_none(),
+        "the closed agent still holds the late candidate's socket open"
+    );
+
+    Ok(())
+}
