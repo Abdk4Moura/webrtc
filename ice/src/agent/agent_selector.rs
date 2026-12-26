@@ -42,7 +42,7 @@ trait ControllingSelector {
 }
 
 #[async_trait]
-trait ControlledSelector {
+pub(crate) trait ControlledSelector {
     async fn start(&self);
     async fn contact_candidates(&self);
     async fn ping_candidate(
@@ -400,6 +400,23 @@ impl ControllingSelector for AgentInternal {
     }
 }
 
+impl AgentInternal {
+    /// Does a pair the controlling agent nominated become the selected one?
+    /// When none is selected yet; and when it outranks the selected pair: of
+    /// several nominated pairs the controlled agent uses the highest-priority
+    /// one (RFC 8445 section 8.1.1). Keeping the first nomination for the
+    /// life of the session left this end sending on a pair the controlling
+    /// agent had moved off: a browser nominated its TURN-over-TLS relay first,
+    /// then its server-reflexive pair, and kept receiving at 0.6 MB/s on the
+    /// relay it no longer used.
+    fn takes_nomination(&self, p: &Arc<CandidatePair>) -> bool {
+        match self.agent_conn.get_selected_pair() {
+            None => true,
+            Some(selected) => !Arc::ptr_eq(&selected, p) && p.priority() > selected.priority(),
+        }
+    }
+}
+
 #[async_trait]
 impl ControlledSelector for AgentInternal {
     async fn start(&self) {}
@@ -479,7 +496,7 @@ impl ControlledSelector for AgentInternal {
                 log::trace!("Found valid candidate pair: {p}");
 
                 if p.nominate_on_binding_success.load(Ordering::SeqCst)
-                    && self.agent_conn.get_selected_pair().is_none()
+                    && self.takes_nomination(&p)
                 {
                     self.set_selected_pair(Some(Arc::clone(&p))).await;
                 }
@@ -516,7 +533,7 @@ impl ControlledSelector for AgentInternal {
                     // previously sent by this pair produced a successful response and
                     // generated a valid pair (Section 7.2.5.3.2).  The agent sets the
                     // nominated flag value of the valid pair to true.
-                    if self.agent_conn.get_selected_pair().is_none() {
+                    if self.takes_nomination(&p) {
                         self.set_selected_pair(Some(Arc::clone(&p))).await;
                     }
                 } else {

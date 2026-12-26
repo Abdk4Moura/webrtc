@@ -2201,3 +2201,103 @@ async fn test_lite_lifecycle() -> Result<()> {
 
     Ok(())
 }
+
+/// A controlled agent follows the controlling agent to a better pair: a
+/// browser nominated its relayed pair first and then its server-reflexive
+/// pair; this end kept the first for the life of the session and sent every
+/// byte over the relay the browser had left. Of the nominated pairs the
+/// controlled agent uses the highest-priority one; a later nomination of a
+/// worse pair does not move it back.
+#[tokio::test]
+async fn test_controlled_agent_takes_a_better_nomination() -> Result<()> {
+    let a = Agent::new(AgentConfig::default()).await?;
+    a.internal.is_controlling.store(false, Ordering::SeqCst);
+
+    let local: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateHostConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "192.168.0.2".to_owned(),
+                port: 777,
+                component: 1,
+                conn: Some(Arc::new(MockConn {})),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .new_candidate_host()?,
+    );
+    let relay: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateRelayConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "1.2.3.4".to_owned(),
+                port: 12340,
+                component: 1,
+                ..Default::default()
+            },
+            rel_addr: "4.3.2.1".to_owned(),
+            rel_port: 43210,
+            ..Default::default()
+        }
+        .new_candidate_relay()?,
+    );
+    let srflx: Arc<dyn Candidate + Send + Sync> = Arc::new(
+        CandidateServerReflexiveConfig {
+            base_config: CandidateBaseConfig {
+                network: "udp".to_owned(),
+                address: "10.10.10.2".to_owned(),
+                port: 19218,
+                component: 1,
+                ..Default::default()
+            },
+            rel_addr: "4.3.2.1".to_owned(),
+            rel_port: 43212,
+        }
+        .new_candidate_server_reflexive()?,
+    );
+    for remote in [&relay, &srflx] {
+        a.internal.add_pair(local.clone(), remote.clone()).await;
+        let p = a.internal.find_pair(&local, remote).await.expect("the pair");
+        p.state.store(CandidatePairState::Succeeded as u8, Ordering::SeqCst);
+    }
+
+    let nominate = |remote: Arc<dyn Candidate + Send + Sync>| {
+        let a = &a;
+        let local = local.clone();
+        async move {
+            let (username, local_pwd, tie_breaker) = {
+                let ufrag_pwd = a.internal.ufrag_pwd.lock().await;
+                (
+                    ufrag_pwd.local_ufrag.to_owned() + ":" + ufrag_pwd.remote_ufrag.as_str(),
+                    ufrag_pwd.local_pwd.clone(),
+                    a.internal.tie_breaker.load(Ordering::SeqCst),
+                )
+            };
+            let mut msg = Message::new();
+            msg.build(&[
+                Box::new(BINDING_REQUEST),
+                Box::new(TransactionId::new()),
+                Box::new(Username::new(ATTR_USERNAME, username)),
+                Box::new(UseCandidateAttr::new()),
+                Box::new(AttrControlling(tie_breaker.wrapping_add(1))),
+                Box::new(PriorityAttr(remote.priority())),
+                Box::new(MessageIntegrity::new_short_term_integrity(local_pwd)),
+                Box::new(FINGERPRINT),
+            ])
+            .unwrap();
+            <AgentInternal as super::agent_selector::ControlledSelector>::handle_binding_request(&a.internal, &msg, &local, &remote).await;
+        }
+    };
+    let selected_remote = || a.internal.agent_conn.get_selected_pair().map(|p| p.remote.address());
+
+    nominate(relay.clone()).await;
+    assert_eq!(selected_remote(), Some("1.2.3.4".to_owned()), "the first nomination is selected");
+    nominate(srflx.clone()).await;
+    assert_eq!(selected_remote(), Some("10.10.10.2".to_owned()), "a better nominated pair is taken");
+    nominate(relay.clone()).await;
+    assert_eq!(selected_remote(), Some("10.10.10.2".to_owned()), "a worse one does not move it back");
+
+    a.close().await?;
+    Ok(())
+}
